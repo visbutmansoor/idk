@@ -63,6 +63,7 @@ jobs:
             iproute2 \
             curl \
             wget \
+            aria2 \
             jq \
             e2fsprogs
 
@@ -100,14 +101,20 @@ jobs:
       - name: Fetch Android 7.1 OS Image & Prepare Disk
         run: |
           mkdir -p /tmp/webdroid/iso
-          DEFAULT_ISO="https://archive.org/download/sjarb_android_7.1r5/android-x86_64-7.1-r5-k419.iso"
-          TARGET_URL="${{ inputs.iso_url }}"
-          if [ -z "$TARGET_URL" ]; then
-            TARGET_URL="$DEFAULT_ISO"
-          fi
+          PRIMARY_ISO="https://sourceforge.net/projects/android-x86/files/Release%207.1/android-x86_64-7.1-r5-k419.iso/download"
+          FALLBACK_ISO="https://archive.org/download/sjarb_android_7.1r5/android-x86_64-7.1-r5-k419.iso"
+          CUSTOM_URL="${{ inputs.iso_url }}"
 
-          echo "Downloading Android 7.1 image from: $TARGET_URL"
-          curl -fL --retry 5 --retry-delay 5 --connect-timeout 30 "$TARGET_URL" -o /tmp/webdroid/android.iso
+          if [ -n "$CUSTOM_URL" ]; then
+            echo "Downloading custom Android 7.1 image from: $CUSTOM_URL"
+            aria2c -x 8 -s 8 -k 1M --file-allocation=none -d /tmp/webdroid -o android.iso "$CUSTOM_URL" || curl -fL --retry 3 "$CUSTOM_URL" -o /tmp/webdroid/android.iso
+          else
+            echo "Downloading Android 7.1 image from SourceForge CDN..."
+            if ! aria2c -x 8 -s 8 -k 1M --file-allocation=none --user-agent="Wget/1.21" -d /tmp/webdroid -o android.iso "$PRIMARY_ISO"; then
+              echo "SourceForge failed, falling back to Archive.org..."
+              aria2c -x 8 -s 8 -k 1M --file-allocation=none -d /tmp/webdroid -o android.iso "$FALLBACK_ISO"
+            fi
+          fi
           ls -lh /tmp/webdroid/android.iso
 
           7z x -y -o/tmp/webdroid/iso /tmp/webdroid/android.iso kernel initrd.img ramdisk.img system.sfs || true
