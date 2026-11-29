@@ -41,7 +41,7 @@ permissions:
 jobs:
   webdroid-vm:
     name: Android 7.1 VM & TigerVNC/KasmVNC Tunnel
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 345
 
     steps:
@@ -66,11 +66,7 @@ jobs:
             qemu-system-gui \
             qemu-utils \
             openbox \
-            tigervnc-standalone-server \
-            tigervnc-common \
             p7zip-full \
-            python3-pip \
-            python3-numpy \
             netcat-openbsd \
             iproute2 \
             curl \
@@ -78,15 +74,12 @@ jobs:
             aria2 \
             jq \
             e2fsprogs \
-            ssl-cert \
-            lsb-release
+            ssl-cert
 
-          CODENAME=$(lsb_release -cs)
-          KASMVNC_URL="https://github.com/kasmtech/KasmVNC/releases/download/v1.5.2/kasmvncserver_ubuntu_${CODENAME}_1.5.2_amd64.deb"
-          echo "Downloading KasmVNC (TigerVNC-based WebP/QOI engine) for ${CODENAME}..."
-          if curl -fsSL "$KASMVNC_URL" -o /tmp/kasmvnc.deb; then
-            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y /tmp/kasmvnc.deb || true
-          fi
+          KASMVNC_URL="https://github.com/kasmtech/KasmVNC/releases/download/v1.5.2/kasmvncserver_ubuntu_noble_1.5.2_amd64.deb"
+          echo "Installing KasmVNC (TigerVNC-based WebP/QOI engine)..."
+          curl -fsSL "$KASMVNC_URL" -o /tmp/kasmvnc.deb
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends /tmp/kasmvnc.deb
 
           curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -o /tmp/cloudflared
           sudo install -m 0755 /tmp/cloudflared /usr/local/bin/cloudflared
@@ -130,30 +123,29 @@ jobs:
 
           VNC_MODE="kasmvnc"
           HTTPD_DIR=$(ls -d /usr/share/kasmvnc/www 2>/dev/null || find /usr -type d -path "*kasmvnc*www" 2>/dev/null | head -n 1 || true)
+          echo "Found KasmVNC web root: ${HTTPD_DIR}"
 
-          if command -v Xvnc >/dev/null 2>&1 && [ -n "$HTTPD_DIR" ]; then
-            mkdir -p "$HOME/.vnc"
-            if command -v kasmvncpasswd >/dev/null 2>&1; then
-              printf "webdroid\nwebdroid\n" | kasmvncpasswd -u webdroid -w -o "$HOME/.kasmpasswd" >/dev/null 2>&1 || true
-            fi
-
-            echo "Starting KasmVNC (TigerVNC core) Xvnc on :1 (WebSocket :8000, RFB :5901)..."
-            nohup Xvnc :1 \
-              -interface 0.0.0.0 \
-              -websocketPort 8000 \
-              -sslOnly 0 \
-              -disableBasicAuth \
-              -SecurityTypes None \
-              -httpd "$HTTPD_DIR" \
-              -geometry "${WIDTH}x${HEIGHT}" \
-              -depth 24 \
-              -rfbport 5901 \
-              -FrameRate 60 \
-              -AlwaysShared \
-              -desktop "WebDroid-N7 Android 7.1" \
-              > /tmp/xvnc.log 2>&1 &
-            sleep 3
+          mkdir -p "$HOME/.vnc"
+          if command -v kasmvncpasswd >/dev/null 2>&1; then
+            printf "webdroid\nwebdroid\n" | kasmvncpasswd -u webdroid -w -o "$HOME/.kasmpasswd" >/dev/null 2>&1 || true
           fi
+
+          echo "Starting KasmVNC (TigerVNC core) Xvnc on :1 (WebSocket :8000, RFB :5901)..."
+          nohup Xvnc :1 \
+            -interface 0.0.0.0 \
+            -websocketPort 8000 \
+            -sslOnly 0 \
+            -disableBasicAuth \
+            -SecurityTypes None \
+            -httpd "$HTTPD_DIR" \
+            -geometry "${WIDTH}x${HEIGHT}" \
+            -depth 24 \
+            -rfbport 5901 \
+            -FrameRate 60 \
+            -AlwaysShared \
+            -desktop "WebDroid-N7 Android 7.1" \
+            > /tmp/xvnc.log 2>&1 &
+          sleep 3
 
           if ! curl -fsS http://127.0.0.1:8000/ >/dev/null 2>&1; then
             echo "KasmVNC Xvnc check failed; logs:"
@@ -161,7 +153,8 @@ jobs:
             pkill -f "Xvnc :1" || true
             sleep 1
             VNC_MODE="tigervnc-novnc"
-            echo "Starting TigerVNC Xtigervnc + websockify fallback..."
+            echo "Installing TigerVNC + websockify fallback..."
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends tigervnc-standalone-server tigervnc-common python3-pip python3-numpy
             nohup Xtigervnc :1 \
               -geometry "${WIDTH}x${HEIGHT}" \
               -depth 24 \
@@ -233,7 +226,7 @@ jobs:
           fi
 
           sleep 3
-          if ! pgrep -x qemu-system-x86_64 > /dev/null; then
+          if ! pgrep -f "qemu-system-x86_64" > /dev/null; then
             echo "QEMU failed to start:"
             cat /tmp/qemu.log || true
             exit 1
@@ -324,7 +317,7 @@ jobs:
             sleep 60
             ELAPSED=$((ELAPSED + 1))
 
-            if ! pgrep -x qemu-system-x86_64 > /dev/null; then
+            if ! pgrep -f "qemu-system-x86_64" > /dev/null; then
               echo "QEMU process exited at minute ${ELAPSED}."
               cat /tmp/qemu.log | tail -n 30 || true
               break
