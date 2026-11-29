@@ -1,0 +1,312 @@
+name: WebDroid-N7 Android 7.1 VM
+
+on:
+  workflow_dispatch:
+    inputs:
+      resolution:
+        description: Display resolution (WxH)
+        required: false
+        default: "1280x720"
+        type: choice
+        options:
+          - "1280x720"
+          - "1920x1080"
+          - "1024x768"
+      memory_mb:
+        description: VM RAM in MB
+        required: false
+        default: "6144"
+        type: string
+      cpus:
+        description: Virtual CPU cores
+        required: false
+        default: "4"
+        type: string
+      iso_url:
+        description: Optional direct URL to a Bliss OS 7.2 / Android 7.1 x86 ISO
+        required: false
+        default: ""
+        type: string
+      session_minutes:
+        description: Session duration in minutes (max 330 for 5.5 hours)
+        required: false
+        default: "330"
+        type: string
+
+permissions:
+  contents: read
+  issues: write
+  actions: read
+
+jobs:
+  webdroid-vm:
+    name: Android 7.1 VM & Cloudflare Tunnel
+    runs-on: ubuntu-latest
+    timeout-minutes: 345
+
+    steps:
+      - name: Clone WebDroid-N7 Repository
+        run: |
+          git clone --depth 1 https://github.com/6lj/WebDroid-N7.git webdroid-n7
+          ls -la webdroid-n7
+
+      - name: Install Virtualization, noVNC, and Cloudflare Tunnel
+        run: |
+          sudo apt-get update -y
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            qemu-system-x86 \
+            qemu-utils \
+            p7zip-full \
+            python3-pip \
+            python3-numpy \
+            netcat-openbsd \
+            iproute2 \
+            curl \
+            wget \
+            jq \
+            e2fsprogs
+
+          if [ -e /dev/kvm ]; then
+            sudo chmod 666 /dev/kvm || true
+            echo "KVM device detected and enabled."
+          else
+            echo "No /dev/kvm device found; QEMU will use software emulation."
+          fi
+
+          sudo mkdir -p /opt/noVNC
+          curl -fsSL https://github.com/novnc/noVNC/archive/refs/tags/v1.4.0.tar.gz | sudo tar -xz --strip-components=1 -C /opt/noVNC
+          sudo cp webdroid-n7/Bliss-v7.2-android_x86/index.html /opt/noVNC/bliss-index.html || true
+
+          cat << 'EOF' | sudo tee /opt/noVNC/index.html > /dev/null
+          <!DOCTYPE html>
+          <html lang="en">
+          <head>
+            <meta charset="utf-8" />
+            <meta http-equiv="refresh" content="0; url=/vnc.html?autoconnect=true&resize=scale&reconnect=true&reconnect_delay=2000" />
+            <title>WebDroid-N7 Android 7.1</title>
+          </head>
+          <body style="background:#0f172a;color:#e2e8f0;font-family:sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;">
+            <p>Connecting to Android 7.1 display...</p>
+          </body>
+          </html>
+          EOF
+
+          pip3 install --break-system-packages websockify numpy || pip3 install websockify numpy
+
+          curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -o /tmp/cloudflared
+          sudo install -m 0755 /tmp/cloudflared /usr/local/bin/cloudflared
+          cloudflared --version
+
+      - name: Fetch Android 7.1 OS Image & Prepare Disk
+        run: |
+          mkdir -p /tmp/webdroid/iso
+          DEFAULT_ISO="https://archive.org/download/sjarb_android_7.1r5/android-x86_64-7.1-r5-k419.iso"
+          TARGET_URL="${{ inputs.iso_url }}"
+          if [ -z "$TARGET_URL" ]; then
+            TARGET_URL="$DEFAULT_ISO"
+          fi
+
+          echo "Downloading Android 7.1 image from: $TARGET_URL"
+          curl -fL --retry 5 --retry-delay 5 --connect-timeout 30 "$TARGET_URL" -o /tmp/webdroid/android.iso
+          ls -lh /tmp/webdroid/android.iso
+
+          7z x -y -o/tmp/webdroid/iso /tmp/webdroid/android.iso kernel initrd.img ramdisk.img system.sfs || true
+          ls -la /tmp/webdroid/iso
+
+          truncate -s 8G /tmp/webdroid/data.img
+          mkfs.ext4 -F -L data /tmp/webdroid/data.img
+
+      - name: Boot Android 7.1 VM & Start noVNC
+        run: |
+          RES="${{ inputs.resolution }}"
+          if [ -z "$RES" ]; then RES="1280x720"; fi
+          WIDTH="${RES%x*}"
+          HEIGHT="${RES#*x}"
+          MEM="${{ inputs.memory_mb }}"
+          if [ -z "$MEM" ]; then MEM="6144"; fi
+          CPUS="${{ inputs.cpus }}"
+          if [ -z "$CPUS" ]; then CPUS="4"; fi
+
+          if [ -e /dev/kvm ] && [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
+            KVM_ARGS="-enable-kvm -cpu host"
+            echo "Booting QEMU with hardware KVM acceleration ($CPUS vCPUs, ${MEM}MB RAM, ${WIDTH}x${HEIGHT})"
+          else
+            KVM_ARGS="-cpu qemu64"
+            echo "Booting QEMU with software emulation ($CPUS vCPUs, ${MEM}MB RAM, ${WIDTH}x${HEIGHT})"
+          fi
+
+          if [ -f /tmp/webdroid/iso/kernel ] && [ -f /tmp/webdroid/iso/initrd.img ]; then
+            nohup qemu-system-x86_64 \
+              $KVM_ARGS \
+              -m "$MEM" \
+              -smp "$CPUS" \
+              -vga std \
+              -global VGA.vgamem_mb=64 \
+              -vnc 127.0.0.1:1 \
+              -kernel /tmp/webdroid/iso/kernel \
+              -initrd /tmp/webdroid/iso/initrd.img \
+              -append "root=/dev/ram0 androidboot.selinux=permissive androidboot.hardware=android_x86_64 quiet SRC=/ DATA=/dev/sda UVESA_MODE=${WIDTH}x${HEIGHT} video=${WIDTH}x${HEIGHT}" \
+              -drive file=/tmp/webdroid/android.iso,media=cdrom,readonly=on,index=2 \
+              -drive file=/tmp/webdroid/data.img,format=raw,if=ide,index=0,cache=writeback \
+              -net nic,model=virtio \
+              -net user \
+              -usb \
+              -device usb-tablet \
+              -rtc base=localtime \
+              -display none \
+              > /tmp/qemu.log 2>&1 &
+          else
+            nohup qemu-system-x86_64 \
+              $KVM_ARGS \
+              -m "$MEM" \
+              -smp "$CPUS" \
+              -vga std \
+              -global VGA.vgamem_mb=64 \
+              -vnc 127.0.0.1:1 \
+              -cdrom /tmp/webdroid/android.iso \
+              -drive file=/tmp/webdroid/data.img,format=raw,if=ide,cache=writeback \
+              -net nic,model=virtio \
+              -net user \
+              -usb \
+              -device usb-tablet \
+              -rtc base=localtime \
+              -boot d \
+              -display none \
+              > /tmp/qemu.log 2>&1 &
+          fi
+
+          QEMU_PID=$!
+          echo "QEMU_PID=$QEMU_PID" >> $GITHUB_ENV
+
+          for i in $(seq 1 30); do
+            if nc -z 127.0.0.1 5901; then
+              echo "QEMU VNC server ready on 127.0.0.1:5901"
+              break
+            fi
+            sleep 1
+          done
+
+          nohup websockify --web=/opt/noVNC 8000 127.0.0.1:5901 > /tmp/websockify.log 2>&1 &
+          WEBSOCKIFY_PID=$!
+          echo "WEBSOCKIFY_PID=$WEBSOCKIFY_PID" >> $GITHUB_ENV
+
+          for i in $(seq 1 20); do
+            if curl -fsS http://127.0.0.1:8000/vnc.html > /dev/null 2>&1; then
+              echo "noVNC web proxy ready on port 8000"
+              break
+            fi
+            sleep 1
+          done
+
+      - name: Start Cloudflare Quick Tunnel & Publish Link
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          nohup cloudflared tunnel --no-autoupdate --url http://localhost:8000 > /tmp/cloudflared.log 2>&1 &
+          CF_PID=$!
+          echo "CF_PID=$CF_PID" >> $GITHUB_ENV
+
+          TUNNEL_URL=""
+          for i in $(seq 1 45); do
+            TUNNEL_URL=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' /tmp/cloudflared.log | head -n 1 || true)
+            if [ -n "$TUNNEL_URL" ]; then
+              break
+            fi
+            sleep 2
+          done
+
+          if [ -z "$TUNNEL_URL" ]; then
+            echo "Failed to acquire Cloudflare Quick Tunnel URL:"
+            cat /tmp/cloudflared.log || true
+            exit 1
+          fi
+
+          VNC_DIRECT_URL="${TUNNEL_URL}/vnc.html?autoconnect=true&resize=scale&reconnect=true&reconnect_delay=2000"
+          STARTED_AT=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+          MINS="${{ inputs.session_minutes }}"
+          if [ -z "$MINS" ]; then MINS="330"; fi
+          EXPIRES_AT=$(date -u -d "+${MINS} minutes" +"%Y-%m-%dT%H:%M:%SZ")
+
+          echo "WEBDROID_TUNNEL_URL=${TUNNEL_URL}"
+          echo "WEBDROID_VNC_URL=${VNC_DIRECT_URL}"
+          echo "TUNNEL_URL=${TUNNEL_URL}" >> $GITHUB_ENV
+
+          {
+            echo "## WebDroid-N7 Android 7.1 Live Session"
+            echo ""
+            echo "- **Live Browser Link**: ${VNC_DIRECT_URL}"
+            echo "- **Tunnel Base URL**: ${TUNNEL_URL}"
+            echo "- **Resolution**: ${{ inputs.resolution }}"
+            echo "- **Expires At (UTC)**: ${EXPIRES_AT}"
+          } >> $GITHUB_STEP_SUMMARY
+
+          PAYLOAD=$(jq -n \
+            --arg run_id "${{ github.run_id }}" \
+            --arg tunnel_url "$TUNNEL_URL" \
+            --arg vnc_url "$VNC_DIRECT_URL" \
+            --arg resolution "${{ inputs.resolution }}" \
+            --arg started_at "$STARTED_AT" \
+            --arg expires_at "$EXPIRES_AT" \
+            '{run_id: $run_id, tunnel_url: $tunnel_url, vnc_url: $vnc_url, resolution: $resolution, started_at: $started_at, expires_at: $expires_at}')
+
+          ISSUE_URL=$(gh issue create \
+            --repo "${{ github.repository }}" \
+            --title "webdroid-session-${{ github.run_id }}" \
+            --body "$PAYLOAD" || true)
+
+          if [ -n "$ISSUE_URL" ]; then
+            ISSUE_NUM=$(basename "$ISSUE_URL")
+            echo "SESSION_ISSUE_NUMBER=${ISSUE_NUM}" >> $GITHUB_ENV
+            echo "Published live session metadata to issue #${ISSUE_NUM}"
+          fi
+
+      - name: Keep Android 7.1 Session Alive
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          MINS="${{ inputs.session_minutes }}"
+          if [ -z "$MINS" ]; then MINS="330"; fi
+          if [ "$MINS" -gt 330 ]; then MINS="330"; fi
+          echo "Android 7.1 VM running at: ${TUNNEL_URL}/vnc.html?autoconnect=true&resize=scale"
+          echo "Keeping session alive for ${MINS} minutes..."
+
+          ELAPSED=0
+          while [ "$ELAPSED" -lt "$MINS" ]; do
+            sleep 60
+            ELAPSED=$((ELAPSED + 1))
+
+            if ! pgrep -x qemu-system-x86_64 > /dev/null; then
+              echo "QEMU process exited at minute ${ELAPSED}."
+              cat /tmp/qemu.log | tail -n 30 || true
+              break
+            fi
+
+            if ! pgrep -f "websockify" > /dev/null; then
+              echo "Restarting websockify proxy..."
+              nohup websockify --web=/opt/noVNC 8000 127.0.0.1:5901 > /tmp/websockify.log 2>&1 &
+            fi
+
+            if ! pgrep -x cloudflared > /dev/null; then
+              echo "Cloudflare tunnel dropped; restarting..."
+              nohup cloudflared tunnel --no-autoupdate --url http://localhost:8000 > /tmp/cloudflared.log 2>&1 &
+              sleep 6
+              NEW_URL=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' /tmp/cloudflared.log | tail -n 1 || true)
+              if [ -n "$NEW_URL" ] && [ -n "$SESSION_ISSUE_NUMBER" ]; then
+                NEW_VNC="${NEW_URL}/vnc.html?autoconnect=true&resize=scale&reconnect=true&reconnect_delay=2000"
+                UPDATED_BODY=$(jq -n \
+                  --arg run_id "${{ github.run_id }}" \
+                  --arg tunnel_url "$NEW_URL" \
+                  --arg vnc_url "$NEW_VNC" \
+                  --arg resolution "${{ inputs.resolution }}" \
+                  '{run_id: $run_id, tunnel_url: $tunnel_url, vnc_url: $vnc_url, resolution: $resolution}')
+                gh issue edit "$SESSION_ISSUE_NUMBER" --repo "${{ github.repository }}" --body "$UPDATED_BODY" || true
+              fi
+            fi
+          done
+
+      - name: Close Session Metadata Issue
+        if: always() && env.SESSION_ISSUE_NUMBER != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh issue close "${{ env.SESSION_ISSUE_NUMBER }}" --repo "${{ github.repository }}" --comment "WebDroid-N7 session ended." || true
